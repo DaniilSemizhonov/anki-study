@@ -1,0 +1,363 @@
+"""One private Anki collection exposed to the Obsidian review plugin."""
+
+import base64
+import fcntl
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import sys
+import tempfile
+import threading
+import time
+from getpass import getpass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from anki.collection import Collection
+from anki.cards import Card
+from anki.scheduler_pb2 import CardAnswer
+from anki.sound import SoundOrVideoTag
+from anki.sync import SyncOutput
+from anki.sync_pb2 import SyncAuth
+
+DATA = Path(os.environ.get("BRIDGE_DATA", "/data"))
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
+RATINGS = (CardAnswer.AGAIN, CardAnswer.HARD, CardAnswer.GOOD, CardAnswer.EASY)
+MEDIA_LIMIT = 12 * 1024 * 1024
+SYNC_INTERVAL = 45
+LOG = logging.getLogger("anki-bridge")
+
+
+class ApiError(Exception):
+    def __init__(self, status, message, code="error"):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def write_private(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class Bridge:
+    def __init__(self):
+        self.col = Collection(str(DATA / "collection.anki2"))
+        self.lock = threading.Lock()
+        self.pending = None
+        self.receipts = {}
+        self.initialized = (DATA / "initialized").exists()
+        self.sync_state = "never"
+        self.last_sync = None
+        self.dirty = True
+
+    def status(self):
+        return {
+            "initialized": self.initialized,
+            "sync": self.sync_state,
+            "lastSync": self.last_sync,
+            "dirty": self.dirty,
+        }
+
+    def sync(self):
+        auth_path = DATA / "auth.json"
+        if not auth_path.exists():
+            raise ApiError(503, "Авторизуйте сервис AnkiWeb через команду login.")
+        try:
+            record = json.loads(auth_path.read_text())
+            auth = SyncAuth.FromString(base64.b64decode(record["auth"]))
+            auth.io_timeout_secs = 40
+            outcome = self.col.sync_collection(auth, sync_media=True)
+            if outcome.new_endpoint:
+                auth.endpoint = outcome.new_endpoint
+            if outcome.required not in (SyncOutput.NO_CHANGES, SyncOutput.NORMAL_SYNC):
+                can_download = outcome.required in (SyncOutput.FULL_SYNC, SyncOutput.FULL_DOWNLOAD)
+                empty = self.col.card_count() == 0 and self.col.note_count() == 0
+                if self.initialized or not (can_download and empty):
+                    self.sync_state = "conflict"
+                    self.pending = None
+                    raise ApiError(409, "AnkiWeb требует полную синхронизацию. Выберите актуальную копию в клиенте Anki и сверяйтесь с README.", "full_sync")
+                self.col.close_for_full_sync()
+                try:
+                    self.col.full_upload_or_download(
+                        auth=auth, server_usn=outcome.server_media_usn, upload=False
+                    )
+                finally:
+                    self.col.reopen(after_full_sync=True)
+                self.col.sync_media(auth)
+            if not self.initialized:
+                write_private(DATA / "initialized", b"1\n")
+                self.initialized = True
+        except ApiError:
+            raise
+        except Exception as exc:
+            if self.sync_state != "conflict":
+                self.sync_state = "failed"
+            LOG.warning("Sync failed (%s)", type(exc).__name__)
+            raise ApiError(502, "Ошибка связи с AnkiWeb. Проверьте подключение и авторизацию сервиса.", "sync_failed") from exc
+
+        self.last_sync = int(time.time())
+        self.sync_state = "ok"
+        self.dirty = False
+        return self.status()
+
+    def require_ready(self):
+        if not self.initialized:
+            raise ApiError(409, "Сначала синхронизируйте колоды с AnkiWeb.", "initial_sync")
+        if self.sync_state == "conflict":
+            raise ApiError(409, "Для продолжения нужно разрешить конфликт синхронизации.", "full_sync")
+
+    def decks(self):
+        self.require_ready()
+        root = self.col.sched.deck_due_tree()
+
+        def flatten(node, prefix=""):
+            for child in node.children:
+                name = f"{prefix} / {child.name}" if prefix else child.name
+                if child.deck_id != 1 or child.total_including_children:
+                    yield {
+                        "id": str(child.deck_id), "name": name, "new": child.new_count,
+                        "learn": child.learn_count, "review": child.review_count,
+                    }
+                yield from flatten(child, name)
+
+        return {"decks": list(flatten(root)), "status": self.status()}
+
+    def next_card(self, deck_id):
+        self.require_ready()
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", deck_id) or not any(
+            str(deck.id) == deck_id for deck in self.col.decks.all_names_and_ids()
+        ):
+            raise ApiError(404, "Колода не найдена.")
+        if self.col.decks.current()["id"] != int(deck_id):
+            self.col.decks.select(int(deck_id))
+        queue = self.col.sched.get_queued_cards()
+        self.pending = None
+        if not queue.cards:
+            return {"card": None}
+        queued = queue.cards[0]
+        card = Card(self.col, backend_card=queued.card)
+        card.start_timer()
+        ticket = secrets.token_urlsafe(24)
+        self.pending = (ticket, card, queued.states, time.monotonic())
+
+        def sounds(tags):
+            return [tag.filename for tag in tags if isinstance(tag, SoundOrVideoTag)]
+
+        front, back = card.question(), card.answer()
+        return {"card": {
+            "ticket": ticket, "front": front, "back": back,
+            "frontAudio": sounds(card.question_av_tags()),
+            "backAudio": sounds(card.answer_av_tags()),
+            "intervals": list(self.col.sched.describe_next_states(queued.states)),
+        }}
+
+    def answer(self, data):
+        self.require_ready()
+        ticket, rating = data.get("ticket"), data.get("rating")
+        if not isinstance(ticket, str) or type(rating) is not int or not 1 <= rating <= 4:
+            raise ApiError(400, "Неверная оценка карточки.")
+        if ticket in self.receipts and self.receipts[ticket] == rating:
+            return self.status()
+        pending = self.pending
+        if not pending or pending[0] != ticket or time.monotonic() - pending[3] > 3600:
+            raise ApiError(409, "Карточка устарела. Загрузите следующую.", "stale_card")
+        _, card, states, _ = pending
+        queue = self.col.sched.get_queued_cards()
+        if not queue.cards or queue.cards[0].card.id != card.id or queue.cards[0].states != states:
+            self.pending = None
+            raise ApiError(409, "Очередь Anki изменилась. Загрузите следующую карточку.", "stale_card")
+        self.col.sched.answer_card(self.col.sched.build_answer(
+            card=card, states=states, rating=RATINGS[rating - 1]
+        ))
+        self.pending = None
+        self.receipts[ticket] = rating
+        if len(self.receipts) > 256:
+            del self.receipts[next(iter(self.receipts))]
+        self.dirty = True
+        return self.status()
+
+    def media(self, name):
+        self.require_ready()
+        if not name or Path(name).name != name or name in (".", "..") or "\\" in name:
+            raise ApiError(404, "Файл не найден.")
+        path = Path(self.col.media.dir()) / name
+        mime = mimetypes.guess_type(name)[0] or ""
+        if not mime.startswith(("image/", "audio/", "video/")):
+            raise ApiError(404, "Формат файла не поддерживается.")
+        if path.is_symlink() or not path.is_file():
+            raise ApiError(404, "Файл ещё не загружен из AnkiWeb.")
+        with path.open("rb") as file:
+            content = file.read(MEDIA_LIMIT + 1)
+        if len(content) > MEDIA_LIMIT:
+            raise ApiError(413, "Файл больше 12 МБ.")
+        return mime, content
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+    def log_message(self, *_args):
+        pass
+
+    def send_content(self, status, mime, content):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_json(self, status, data):
+        self.send_content(status, "application/json; charset=utf-8",
+                          json.dumps(data, ensure_ascii=False).encode())
+
+    def read_body(self):
+        length = self.headers.get("Content-Length", "")
+        if not length.isascii() or not length.isdecimal() or len(length) > 4 or int(length) > 2048:
+            raise ApiError(400, "Неверный размер запроса.")
+        try:
+            body = json.loads(self.rfile.read(int(length)))
+        except (UnicodeError, ValueError) as exc:
+            raise ApiError(400, "Неверный JSON.") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, "Ожидается объект JSON.")
+        return body
+
+    def dispatch(self, method):
+        try:
+            if method == "GET" and self.path == "/healthz":
+                self.send_json(200, {"service": "anki-study", "status": "ok"})
+                return
+            access = self.headers.get("Authorization", "").encode()
+            if not hmac.compare_digest(access, self.server.authorization):
+                raise ApiError(401, "Проверьте токен в настройках Obsidian.")
+            url = urlsplit(self.path)
+            query = parse_qs(url.query, max_num_fields=4)
+            bridge = self.server.bridge
+            data = self.read_body() if (method, url.path) == ("POST", "/v1/answer") else None
+            with bridge.lock:
+                match method, url.path:
+                    case "GET", "/v1/status":
+                        result = bridge.status()
+                    case "GET", "/v1/decks":
+                        result = bridge.decks()
+                    case "GET", "/v1/next":
+                        result = bridge.next_card(query.get("deck", [""])[0])
+                    case "POST", "/v1/answer":
+                        result = bridge.answer(data)
+                    case "POST", "/v1/sync":
+                        result = bridge.sync()
+                    case "GET", "/v1/media":
+                        mime, media = bridge.media(query.get("name", [""])[0])
+                        result = None
+                    case _:
+                        raise ApiError(404, "Маршрут не найден.")
+            if result is None:
+                self.send_content(200, mime, media)
+            else:
+                self.send_json(200, result)
+        except ApiError as exc:
+            self.send_json(exc.status, {"error": str(exc), "code": exc.code})
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        except Exception as exc:
+            LOG.error("Request failed (%s)", type(exc).__name__)
+            self.send_json(500, {"error": "Ошибка сервиса Anki.", "code": "internal"})
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+
+def login():
+    username = input("Email AnkiWeb: ").strip()
+    if not username:
+        sys.exit("Введите адрес аккаунта AnkiWeb.")
+    path = DATA / "auth.json"
+    if path.exists() and json.loads(path.read_text())["account"].casefold() != username.casefold():
+        sys.exit("Для другого аккаунта создайте отдельный том.")
+    if not sys.stdin.isatty():
+        sys.exit("Выполните login в интерактивной консоли.")
+    password = getpass("Пароль AnkiWeb: ")
+    with tempfile.TemporaryDirectory() as directory:
+        col = Collection(str(Path(directory) / "login.anki2"))
+        try:
+            auth = col.sync_login(username, password, endpoint=None)
+        except Exception as exc:
+            sys.exit(f"Вход не удался ({type(exc).__name__}).")
+        finally:
+            col.close()
+    write_private(path, json.dumps({
+        "account": username, "auth": base64.b64encode(auth.SerializeToString()).decode(),
+    }).encode())
+    print("Вход выполнен. Теперь запустите синхронизацию в Obsidian.")
+
+
+def auto_sync(bridge, stop):
+    while not stop.wait(SYNC_INTERVAL):
+        with bridge.lock:
+            if bridge.initialized and bridge.dirty and bridge.sync_state != "conflict":
+                try:
+                    bridge.sync()
+                except ApiError:
+                    pass  # Keep the pending synchronization for the next attempt.
+
+
+def serve():
+    token = os.environ.get("BRIDGE_TOKEN", "")
+    if not TOKEN_PATTERN.fullmatch(token):
+        sys.exit("BRIDGE_TOKEN должен содержать 32–128 символов A–Z, a–z, 0–9, _ или -.")
+    with (DATA / "bridge.lock").open("a") as lockfile:
+        try:
+            fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Коллекция уже открыта другим экземпляром сервиса.")
+        bridge = Bridge()
+        stop = threading.Event()
+        worker = threading.Thread(target=auto_sync, args=(bridge, stop), daemon=True)
+        try:
+            with ThreadingHTTPServer(("0.0.0.0", 8769), Handler) as server:
+                server.authorization = f"Bearer {token}".encode()
+                server.bridge = bridge
+                worker.start()
+                signal.signal(signal.SIGTERM, lambda *_: threading.Thread(
+                    target=server.shutdown, daemon=True
+                ).start())
+                LOG.info("Anki bridge listening on port 8769")
+                server.serve_forever()
+        finally:
+            stop.set()
+            if worker.is_alive():
+                worker.join()
+            bridge.col.close()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    DATA.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO)
+    if sys.argv[1:] == ["login"]:
+        login()
+    elif not sys.argv[1:]:
+        serve()
+    else:
+        sys.exit("Usage: python bridge.py [login]")

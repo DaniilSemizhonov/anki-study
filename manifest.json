@@ -1,0 +1,9 @@
+{
+  "id": "anki-study",
+  "name": "Anki Study",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Review your Anki decks in Obsidian and sync progress with AnkiWeb through a private bridge.",
+  "author": "Daniil",
+  "isDesktopOnly": false
+}

@@ -1,0 +1,28 @@
+services:
+  anki-bridge:
+    build: .
+    restart: unless-stopped
+    environment:
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN:?Set BRIDGE_TOKEN in Portainer or .env}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - anki-study-data:/data
+    networks:
+      proxy:
+        aliases:
+          - anki-study-bridge
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8769/healthz', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  proxy:
+    external: true
+    name: ${NPM_NETWORK:-npm_default}
+
+volumes:
+  anki-study-data:
