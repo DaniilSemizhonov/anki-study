@@ -1,4 +1,4 @@
-const { Plugin, ItemView, PluginSettingTab, Setting, requestUrl, renderMath, finishRenderMath } = require("obsidian");
+const { Plugin, ItemView, PluginSettingTab, Setting, setIcon, requestUrl, renderMath, finishRenderMath } = require("obsidian");
 
 const VIEW = "anki-study-review";
 const RATINGS = ["Снова", "Трудно", "Хорошо", "Легко"];
@@ -255,14 +255,28 @@ class StudyView extends ItemView {
     if (!this.active) return;
     this.releaseCard();
     this.releaseCard = () => {};
-    const root = this.contentEl;
-    root.empty();
+    this.contentEl.empty();
+    const root = this.contentEl.createDiv({ cls: "anki-study-page" });
     const toolbar = root.createDiv({ cls: "anki-study-toolbar" });
-    if (this.deck) this.button(toolbar, "Колоды", () => this.back());
-    this.button(toolbar, "Синхронизировать", () => this.refresh(true), true);
-    if (!this.deck) this.button(toolbar, "Обновить список", () => this.refresh(false));
+    if (this.deck) {
+      const back = this.button(toolbar, "Колоды", () => this.back());
+      const arrow = back.createSpan();
+      setIcon(arrow, "chevron-left");
+      back.prepend(arrow);
+    }
+    const tools = toolbar.createDiv({ cls: "anki-study-tools" });
+    this.syncLabel = tools.createSpan({ cls: "anki-study-meta", text: this.statusText() });
+    const sync = this.button(tools, "", () => this.refresh(true));
+    sync.setAttribute("aria-label", "Синхронизировать");
+    sync.title = "Синхронизировать";
+    setIcon(sync, "refresh-cw");
+    if (!this.deck) {
+      const refresh = this.button(tools, "", () => this.refresh(false));
+      refresh.setAttribute("aria-label", "Обновить список колод");
+      refresh.title = "Обновить список колод";
+      setIcon(refresh, "list-restart");
+    }
     root.createEl("h2", { text: this.deck ? this.deck.name : "Колоды Anki" });
-    this.syncLabel = root.createDiv({ cls: "anki-study-meta", text: this.statusText() });
     if (this.busy || this.message) {
       root.createDiv({ attr: { role: "status" }, cls: "anki-study-status", text: this.busy ? "Загрузка…" : this.message });
     }
@@ -287,9 +301,11 @@ class StudyView extends ItemView {
     }
 
     const { card, revealed } = this;
-    this.releaseCard = mountCard(root, this.plugin, revealed ? card.back : card.front,
+    const surface = root.createDiv({ cls: "anki-study-surface" });
+    surface.createDiv({ cls: "anki-study-side", text: revealed ? "Ответ" : "Вопрос" });
+    this.releaseCard = mountCard(surface, this.plugin, revealed ? card.back : card.front,
       revealed ? card.backAudio : card.frontAudio, revealed);
-    const actions = root.createDiv({ cls: "anki-study-actions" });
+    const actions = surface.createDiv({ cls: "anki-study-actions" });
     if (!revealed) {
       this.button(actions, "Показать ответ", () => {
         this.revealed = true;
@@ -360,10 +376,10 @@ function mediaName(raw) {
 }
 
 function mountCard(root, plugin, html, sounds, revealed) {
-  const iframe = root.createEl("iframe", {
-    cls: "anki-study-card",
-    attr: { title: revealed ? "Ответ карточки" : "Вопрос карточки", sandbox: "allow-same-origin" },
-  });
+  const iframe = root.ownerDocument.createElement("iframe");
+  iframe.className = "anki-study-card";
+  iframe.title = revealed ? "Ответ карточки" : "Вопрос карточки";
+  iframe.setAttribute("sandbox", "allow-same-origin");
   const urls = new Set();
   let active = true;
   let observer;
@@ -400,6 +416,14 @@ function mountCard(root, plugin, html, sounds, revealed) {
     const custom = doc.createElement("style");
     custom.textContent = Array.from(markup.content.querySelectorAll("style"), (style) => style.textContent).join("\n");
     doc.head.append(custom);
+    const theme = doc.createElement("style");
+    theme.textContent = `html,body{background:transparent!important;margin:0}
+      body .card{background-color:transparent!important;color:${rgba}!important;
+      font-family:system-ui,sans-serif;font-size:clamp(18px,4vw,25px);
+      line-height:1.55;text-align:start;padding:0;display:flow-root}
+      hr{border:0;border-top:1px solid currentColor;opacity:.22;margin:1em 0}
+      mjx-container{overflow-x:auto;max-width:100%}`;
+    doc.head.append(theme);
     const card = doc.createElement("div");
     const themeRoot = root.ownerDocument.body.classList.contains("theme-dark");
     doc.body.classList.toggle("nightMode", themeRoot);
@@ -427,6 +451,9 @@ function mountCard(root, plugin, html, sounds, revealed) {
     }
 
     copy(markup.content, card);
+    if (!card.textContent.trim() && !card.querySelector("img,svg,mjx-container") && !sounds?.length) {
+      card.append("На этой стороне нет отображаемого содержимого.");
+    }
     for (const filename of new Set(sounds || [])) {
       const element = doc.createElement(/\.(mp4|webm|mov)$/i.test(filename) ? "video" : "audio");
       element.controls = true;
@@ -442,6 +469,8 @@ function mountCard(root, plugin, html, sounds, revealed) {
     observer.observe(doc.body);
   }, { once: true });
   iframe.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src blob: data:; media-src blob:; style-src \'unsafe-inline\'; form-action \'none\'; base-uri \'none\'"><body></body>';
+
+  root.append(iframe);
 
   return () => {
     active = false;

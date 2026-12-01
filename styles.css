@@ -1,66 +1,31 @@
-.anki-study {
-  max-width: 760px;
-  margin-inline: auto;
-  padding: clamp(12px, 3vw, 24px);
-}
-
-.anki-study h2 {
-  overflow-wrap: anywhere;
-  margin-bottom: 8px;
-}
-
-.anki-study-toolbar,
-.anki-study-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.anki-study button {
-  white-space: normal;
-  min-height: 44px;
-  height: auto;
-}
-
-.anki-study-meta,
-.anki-study-count {
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-.anki-study-status {
-  margin-block: 12px;
-}
-
-.anki-study-decks {
-  display: grid;
-  gap: 8px;
-  margin-top: 16px;
-}
-
-.anki-study-decks button,
-.anki-study-actions button {
-  flex-direction: column;
-  align-items: flex-start;
-  padding: 10px 12px;
-  gap: 3px;
-  text-align: left;
-}
-
-.anki-study-actions button.mod-cta .anki-study-count {
-  color: inherit;
-}
-
-.anki-study-card {
-  display: block;
-  width: 100%;
-  min-height: 100px;
-  margin: 14px 0;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  background: var(--background-primary-alt);
-}
-
-.anki-study-actions button {
-  flex: 1 1 125px;
+.anki-study.view-content {container-type:inline-size;overflow:auto;padding:0}
+.anki-study-page {box-sizing:border-box;max-width:720px;margin:auto;padding:clamp(16px,5%,40px);padding-bottom:max(28px,env(safe-area-inset-bottom))}
+.anki-study-page h2 {margin:24px 0 22px;font-size:clamp(24px,4vw,34px);line-height:1.16;letter-spacing:-.035em;overflow-wrap:anywhere}
+.anki-study-toolbar,.anki-study-tools {display:flex;align-items:center;gap:6px}
+.anki-study-tools {margin-inline-start:auto}
+.anki-study-meta,.anki-study-count {color:var(--text-muted);font-size:var(--font-ui-small)}
+.anki-study-page button {cursor:pointer;min-height:44px;height:auto;white-space:normal}
+.anki-study-toolbar button {display:inline-flex;align-items:center;gap:4px;padding:0 10px;background:transparent;box-shadow:none;color:var(--text-muted)}
+.anki-study-toolbar button:hover {background:var(--background-modifier-hover);color:var(--text-normal)}
+.anki-study-tools button {width:44px;justify-content:center}
+.anki-study-surface {background:var(--background-primary-alt);border:1px solid var(--background-modifier-border);border-radius:18px;padding:clamp(18px,4%,32px);overflow:hidden}
+.anki-study-side {display:flex;align-items:center;gap:9px;color:var(--text-muted);font-size:var(--font-ui-small);font-weight:600}
+.anki-study-side::before {content:"";width:20px;height:3px;background:var(--interactive-accent);border-radius:4px}
+.anki-study-card {display:block;border:0;background:transparent;width:100%;margin:22px 0;min-height:120px}
+.anki-study-actions {border-top:1px solid var(--background-modifier-border);padding-top:16px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.anki-study-actions button {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;border-radius:10px;padding:10px 4px;font-weight:600;box-shadow:none}
+.anki-study-actions button:only-child {grid-column:1/-1;justify-self:end;padding-inline:24px}
+.anki-study-actions button.mod-cta .anki-study-count {color:inherit}
+.anki-study-decks {display:grid;gap:8px}
+.anki-study-decks button {position:relative;display:grid;justify-content:start;gap:6px;text-align:start;padding:16px 40px 16px 18px;font-weight:600;background:var(--background-primary-alt);box-shadow:none;border:1px solid var(--background-modifier-border);border-radius:12px;overflow-wrap:anywhere}
+.anki-study-decks button:hover {border-color:var(--interactive-accent)}
+.anki-study-decks button::after {content:"›";position:absolute;inset-inline-end:18px;top:50%;transform:translateY(-50%);color:var(--text-muted)}
+.anki-study-count {font-weight:400}
+.anki-study-status {margin:12px 0;color:var(--text-muted)}
+@container (max-width:480px) {
+  .anki-study-page {padding:16px 12px 32px}
+  .anki-study-page h2 {margin:16px 0}
+  .anki-study-actions {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .anki-study-actions button:only-child {justify-self:stretch}
+  .anki-study-tools .anki-study-meta {font-size:12px;text-align:end}
 }

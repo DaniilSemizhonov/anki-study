@@ -1,0 +1,22 @@
+name: Publish Obsidian release
+on:
+  push:
+    branches: [main]
+    paths: [manifest.json]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish plugin files for BRAT
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --check main.js
+          version=$(jq -er .version manifest.json)
+          if ! gh release view "$version" >/dev/null 2>&1; then
+            gh release create "$version" manifest.json main.js styles.css --target "$GITHUB_SHA" --title "Anki Study $version" --generate-notes
+          fi
