@@ -4,6 +4,7 @@ services:
     restart: unless-stopped
     environment:
       BRIDGE_TOKEN: ${BRIDGE_TOKEN:?Set BRIDGE_TOKEN in Portainer or .env}
+      ANKI_SYNC_URL: ${ANKI_SYNC_URL:-https://anki.gelsemium.xyz/}
       TZ: ${TZ:-Europe/Moscow}
     volumes:
       - anki-study-data:/data

@@ -151,12 +151,12 @@ class StudyView extends ItemView {
   }
 
   statusText() {
-    if (this.status?.sync === "conflict") return "AnkiWeb требует разрешить конфликт.";
-    if (this.status?.sync === "failed") return "Последняя синхронизация с AnkiWeb не удалась.";
-    if (this.status?.dirty && this.status.initialized) return "Есть изменения для отправки в AnkiWeb.";
+    if (this.status?.sync === "conflict") return "Сервер Anki требует разрешить конфликт.";
+    if (this.status?.sync === "failed") return "Последняя синхронизация с сервером Anki не удалась.";
+    if (this.status?.dirty && this.status.initialized) return "Есть изменения для отправки на сервер Anki.";
     if (!this.status?.lastSync) return "";
     const time = new Date(this.status.lastSync * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-    return "Синхронизация AnkiWeb · " + time;
+    return "Синхронизация Anki · " + time;
   }
 
   async updateStatus() {

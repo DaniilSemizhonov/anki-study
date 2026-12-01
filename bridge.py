@@ -53,6 +53,15 @@ def write_private(path, content):
             temporary.unlink(missing_ok=True)
 
 
+def sync_endpoint():
+    value = os.environ.get("ANKI_SYNC_URL", "").strip()
+    url = urlsplit(value)
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.query or url.fragment):
+        raise ValueError("Укажите в ANKI_SYNC_URL HTTPS-адрес сервера синхронизации Anki.")
+    return value.rstrip("/") + "/"
+
+
 class Bridge:
     def __init__(self):
         self.col = Collection(str(DATA / "collection.anki2"))
@@ -75,21 +84,26 @@ class Bridge:
     def sync(self):
         auth_path = DATA / "auth.json"
         if not auth_path.exists():
-            raise ApiError(503, "Авторизуйте сервис AnkiWeb через команду login.")
+            raise ApiError(503, "Авторизуйте мост на своём сервере Anki командой login.")
         try:
             record = json.loads(auth_path.read_text())
+            endpoint = sync_endpoint()
+            if record.get("endpoint") != endpoint:
+                raise ApiError(
+                    409, "Сессия привязана к другому серверу. Проверьте раздел о смене сервера в README.",
+                    "sync_server_changed",
+                )
             auth = SyncAuth.FromString(base64.b64decode(record["auth"]))
+            auth.endpoint = endpoint
             auth.io_timeout_secs = 40
             outcome = self.col.sync_collection(auth, sync_media=True)
-            if outcome.new_endpoint:
-                auth.endpoint = outcome.new_endpoint
             if outcome.required not in (SyncOutput.NO_CHANGES, SyncOutput.NORMAL_SYNC):
                 can_download = outcome.required in (SyncOutput.FULL_SYNC, SyncOutput.FULL_DOWNLOAD)
                 empty = self.col.card_count() == 0 and self.col.note_count() == 0
                 if self.initialized or not (can_download and empty):
                     self.sync_state = "conflict"
                     self.pending = None
-                    raise ApiError(409, "AnkiWeb требует полную синхронизацию. Выберите актуальную копию в клиенте Anki и сверяйтесь с README.", "full_sync")
+                    raise ApiError(409, "Сервер Anki требует полную синхронизацию. Выберите актуальную копию в клиенте Anki и сверяйтесь с README.", "full_sync")
                 self.col.close_for_full_sync()
                 try:
                     self.col.full_upload_or_download(
@@ -107,7 +121,7 @@ class Bridge:
             if self.sync_state != "conflict":
                 self.sync_state = "failed"
             LOG.warning("Sync failed (%s)", type(exc).__name__)
-            raise ApiError(502, "Ошибка связи с AnkiWeb. Проверьте подключение и авторизацию сервиса.", "sync_failed") from exc
+            raise ApiError(502, "Ошибка связи с сервером Anki. Проверьте подключение и авторизацию сервиса.", "sync_failed") from exc
 
         self.last_sync = int(time.time())
         self.sync_state = "ok"
@@ -116,7 +130,7 @@ class Bridge:
 
     def require_ready(self):
         if not self.initialized:
-            raise ApiError(409, "Сначала синхронизируйте колоды с AnkiWeb.", "initial_sync")
+            raise ApiError(409, "Сначала синхронизируйте колоды с сервером Anki.", "initial_sync")
         if self.sync_state == "conflict":
             raise ApiError(409, "Для продолжения нужно разрешить конфликт синхронизации.", "full_sync")
 
@@ -199,7 +213,7 @@ class Bridge:
         if not mime.startswith(("image/", "audio/", "video/")):
             raise ApiError(404, "Формат файла не поддерживается.")
         if path.is_symlink() or not path.is_file():
-            raise ApiError(404, "Файл ещё не загружен из AnkiWeb.")
+            raise ApiError(404, "Файл ещё не загружен с сервера Anki.")
         with path.open("rb") as file:
             content = file.read(MEDIA_LIMIT + 1)
         if len(content) > MEDIA_LIMIT:
@@ -289,25 +303,32 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def login():
-    username = input("Email AnkiWeb: ").strip()
-    if not username:
-        sys.exit("Введите адрес аккаунта AnkiWeb.")
-    path = DATA / "auth.json"
-    if path.exists() and json.loads(path.read_text())["account"].casefold() != username.casefold():
-        sys.exit("Для другого аккаунта создайте отдельный том.")
     if not sys.stdin.isatty():
         sys.exit("Выполните login в интерактивной консоли.")
-    password = getpass("Пароль AnkiWeb: ")
+    try:
+        endpoint = sync_endpoint()
+    except ValueError as exc:
+        sys.exit(str(exc))
+    username = input("Логин на сервере Anki: ").strip()
+    if not username:
+        sys.exit("Введите логин на сервере Anki.")
+    path = DATA / "auth.json"
+    if path.exists():
+        record = json.loads(path.read_text())
+        if record.get("endpoint") != endpoint or record["account"].casefold() != username.casefold():
+            sys.exit("Для другого сервера или аккаунта используйте отдельный том.")
+    password = getpass("Пароль сервера Anki: ")
     with tempfile.TemporaryDirectory() as directory:
         col = Collection(str(Path(directory) / "login.anki2"))
         try:
-            auth = col.sync_login(username, password, endpoint=None)
+            auth = col.sync_login(username, password, endpoint=endpoint)
         except Exception as exc:
             sys.exit(f"Вход не удался ({type(exc).__name__}).")
         finally:
             col.close()
     write_private(path, json.dumps({
-        "account": username, "auth": base64.b64encode(auth.SerializeToString()).decode(),
+        "account": username, "endpoint": endpoint,
+        "auth": base64.b64encode(auth.SerializeToString()).decode(),
     }).encode())
     print("Вход выполнен. Теперь запустите синхронизацию в Obsidian.")
 
