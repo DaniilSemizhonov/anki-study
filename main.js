@@ -86,8 +86,8 @@ class Settings extends PluginSettingTab {
     this.containerEl.empty();
     new Setting(this.containerEl)
       .setName("Адрес моста")
-      .setDesc("HTTPS-адрес сервиса, который вы развернули.")
-      .addText((input) => input.setPlaceholder("https://anki-study.example.com")
+      .setDesc("HTTPS-адрес сервиса, включая путь /obs при его использовании.")
+      .addText((input) => input.setPlaceholder("https://anki.gelsemium.xyz/obs")
         .setValue(this.plugin.address).onChange(async (value) => {
           if (this.plugin.address !== value) this.plugin.token = "";
           this.plugin.address = value;

@@ -11,7 +11,8 @@ Obsidian на телефоне  →  HTTPS-сервис на VPS  ↔  AnkiWeb  
 1. Синхронизируйте колоды в Anki на Mac с официальным AnkiWeb. Проверьте, что они появились на [ankiweb.net](https://ankiweb.net/decks). Если Anki на Mac подключён к собственному серверу синхронизации, колоды на нём нужно отдельно загрузить в официальный AnkiWeb.
 2. Создайте случайный токен командой `openssl rand -hex 32`. В Portainer на Docker Standalone откройте **Stacks → Add stack → Git repository**. Укажите URL этого репозитория и путь **compose.yaml**. Задайте переменную `BRIDGE_TOKEN` со сгенерированным значением. Переменную `NPM_NETWORK` задайте, если сеть вашего Nginx Proxy Manager называется иначе, чем `npm_default`. Нажмите **Deploy the stack**.
 3. Откройте консоль нового контейнера в Portainer или выполните `docker compose exec anki-bridge python bridge.py login` из каталога стека на VPS. В консоли контейнера команда будет `python bridge.py login`. Введите email и пароль официального AnkiWeb. Пароль запрашивается интерактивно, ключ сессии хранится в Docker-томе.
-4. Создайте DNS-запись поддомена для Nginx Proxy Manager. В **Proxy Hosts** добавьте поддомен со схемой `http`, адресом назначения `anki-study-bridge` и портом `8769`. Выпустите SSL-сертификат и включите **Force SSL**. Внешний HTTPS-адрес вида `https://anki-study.example.com/healthz` должен вернуть `{"service":"anki-study","status":"ok"}`. Запрос к `/v1/status` без токена должен вернуть HTTP 401.
+4. В Nginx Proxy Manager откройте существующий Proxy Host `anki.gelsemium.xyz`. В поле **Advanced → Custom Nginx Configuration** добавьте содержимое `routing.conf` и сохраните. Маршрут `/obs/` направляет запросы в `anki-study-bridge:8769`, удаляя префикс перед передачей сервису. Контейнеры сервиса и Nginx Proxy Manager должны быть в сети `npm_default` либо сети из `NPM_NETWORK`.
+5. Проверьте `https://anki.gelsemium.xyz/obs/healthz`. Ожидается `{"service":"anki-study","status":"ok"}`. Запрос к `https://anki.gelsemium.xyz/obs/v1/status` без токена должен вернуть HTTP 401.
 
 Если используете Docker Compose напрямую, склонируйте репозиторий и установите те же переменные в локальном `.env`. Запуск — `docker compose up -d --build`.
 
@@ -19,7 +20,7 @@ Obsidian на телефоне  →  HTTPS-сервис на VPS  ↔  AnkiWeb  
 
 1. Установите и включите **BRAT** из каталога сторонних плагинов Obsidian.
 2. Откройте настройки BRAT и нажмите **Add beta plugin**. Вставьте URL этого репозитория и установите последний релиз. Повторите на телефоне, если настройки плагинов между устройствами не синхронизируются.
-3. Включите **Anki Study** в списке сторонних плагинов. В настройках плагина укажите HTTPS-адрес моста и `BRIDGE_TOKEN`. Можно включить «Запомнить токен на этом устройстве».
+3. Включите **Anki Study** в списке сторонних плагинов. В настройках плагина укажите `https://anki.gelsemium.xyz/obs` и `BRIDGE_TOKEN`. Можно включить «Запомнить токен на этом устройстве».
 4. Откройте **Anki Study: Открыть тренировку** из палитры команд или через значок на ленте. Нажмите **Синхронизировать** и выберите колоду.
 
 Для ручной установки скачайте `manifest.json`, `main.js` и `styles.css` со страницы релиза и положите их в `.obsidian/plugins/anki-study/` внутри нужного хранилища.
