@@ -4,7 +4,7 @@ const VIEW = "anki-study-review";
 const RATINGS = ["Снова", "Трудно", "Хорошо", "Легко"];
 const TOKEN_KEY = "anki-study-local-token";
 const TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
-const TAGS = new Set("a abbr b bdi bdo blockquote br caption center cite code col colgroup dd del details dfn div dl dt em figcaption figure font h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q rp rt ruby s samp small span strike strong sub summary sup table tbody td tfoot th thead tr u ul var wbr".split(" "));
+const TAGS = new Set("a abbr b bdi bdo blockquote br caption center cite code col colgroup dd del details dfn div dl dt em figcaption figure font h1 h2 h3 h4 h5 h6 hr i img ins kbd li main article section header footer aside mark ol p pre q rp rt ruby s samp small span strike strong sub summary sup table tbody td tfoot th thead tr u ul var wbr".split(" "));
 const ATTRIBUTES = new Set("alt align bgcolor border cellpadding cellspacing class color colspan dir face height id lang rowspan size start style title type valign width".split(" "));
 
 class BridgeError extends Error {
