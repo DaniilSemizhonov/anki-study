@@ -1,4 +1,4 @@
-const { Plugin, ItemView, PluginSettingTab, Setting, setIcon, requestUrl, renderMath, finishRenderMath } = require("obsidian");
+const { Plugin, ItemView, PluginSettingTab, Setting, setIcon, requestUrl, loadMathJax, renderMath, finishRenderMath } = require("obsidian");
 
 const VIEW = "anki-study-review";
 const RATINGS = ["Снова", "Трудно", "Хорошо", "Легко"];
@@ -164,7 +164,9 @@ class StudyView extends ItemView {
     try {
       const status = await this.plugin.request("status");
       if (!this.active || this.busy) return;
+      const changed = status.conflict?.ticket !== this.status?.conflict?.ticket;
       this.status = status;
+      if (changed) { this.render(); return; }
       if (this.syncLabel) this.syncLabel.textContent = this.statusText();
     } catch { /* Leave the last successful status visible. */ }
   }
@@ -209,6 +211,48 @@ class StudyView extends ItemView {
       if (this.deck && !this.decks.some((deck) => deck.id === this.deck.id)) this.deck = null;
       if (this.deck) await this.loadCard();
     });
+  }
+
+  showConflict(root) {
+    const conflict = this.status.conflict;
+    if (!conflict) {
+      root.createEl("p", { text: "Обновите контейнер моста в Portainer из ветки main и снова нажмите «Синхронизировать»." });
+      return;
+    }
+    const panel = root.createDiv({ cls: "anki-study-surface" });
+    panel.createEl("h3", { text: "Какую коллекцию сохранить?" });
+    panel.createEl("p", { text: `На мосту карточек: ${conflict.cards}. Перед заменой мост сохранит резервную копию своей коллекции.` });
+    if (!conflict.directions.length) {
+      panel.createEl("p", {text: "Мост пуст. Сначала синхронизируйте актуальную коллекцию с сервера или с Mac."});
+      return;
+    }
+    const selected = this.choice?.ticket === conflict.ticket && this.choice.direction;
+    if (!selected) {
+      for (const direction of conflict.directions) {
+        this.button(panel, direction === "download" ? "Взять коллекцию с сервера Anki" : "Взять коллекцию моста", () => {
+          this.choice = { ticket: conflict.ticket, direction };
+          this.render();
+        });
+      }
+      return;
+    }
+    panel.createEl("p", { text: selected === "download"
+      ? "Коллекция сервера заменит копию на мосту. Неотправленные повторы останутся в резервной копии."
+      : "Коллекция моста заменит коллекцию сервера Anki. Изменения, которые есть только на сервере, будут потеряны." });
+    this.button(panel, "Назад", () => { this.choice = null; this.render(); });
+    this.button(panel, selected === "download" ? "Заменить копию на мосту" : "Заменить коллекцию сервера", () => this.operation(async () => {
+      const choice = this.choice;
+      this.choice = null;
+      try {
+        this.status = await this.plugin.request("resolve", choice);
+      } catch (error) {
+        this.status = await this.plugin.request("status").catch(() => this.status);
+        throw error;
+      }
+      this.card = null;
+      this.deck = null;
+      this.setDecks(await this.plugin.request("decks"));
+    }), true);
   }
 
   async loadCard() {
@@ -281,6 +325,7 @@ class StudyView extends ItemView {
       root.createDiv({ attr: { role: "status" }, cls: "anki-study-status", text: this.busy ? "Загрузка…" : this.message });
     }
     if (this.busy) return;
+    if (this.status?.sync === "conflict") { this.showConflict(root); return; }
     if (!this.plugin.token) {
       root.createDiv({ cls: "anki-study-meta", text: "Укажите адрес и токен в настройках Anki Study, затем нажмите «Синхронизировать»." });
     }
@@ -358,7 +403,27 @@ function appendMathAndText(destination, parent, value) {
     parent.append(value.slice(start, match.index));
     const formula = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5];
     try {
-      const math = renderMath(formula.trim(), match[2] != null || match[5] != null);
+      const display = match[2] != null || match[5] != null;
+      const engine = destination.defaultView.parent.MathJax;
+      if (engine?.tex2mml) {
+        const xml = new DOMParser().parseFromString(engine.tex2mml(formula.trim(), { display }), "application/xml");
+        const math = xml.documentElement;
+        if (math.localName !== "math") throw new Error("Invalid MathML");
+        for (const element of [math, ...math.querySelectorAll("*")]) {
+          if (element.namespaceURI !== "http://www.w3.org/1998/Math/MathML" ||
+              ["annotation-xml", "mglyph", "maction"].includes(element.localName)) {
+            element.remove();
+            continue;
+          }
+          for (const attr of Array.from(element.attributes)) {
+            if (/^on/i.test(attr.name) || ["href", "src", "style"].includes(attr.localName)) element.removeAttributeNode(attr);
+          }
+        }
+        parent.append(destination.importNode(math, true));
+        start = match.index + match[0].length;
+        continue;
+      }
+      const math = renderMath(formula.trim(), display);
       finishRenderMath();
       collectMathGlyphs(math, destination);
       parent.append(destination.importNode(math, true));
@@ -405,7 +470,8 @@ function mountCard(root, plugin, html, sounds, revealed) {
     }
   }
 
-  iframe.addEventListener("load", () => {
+  iframe.addEventListener("load", async () => {
+    try { await loadMathJax(); } catch { /* Keep text available if MathJax fails to load. */ }
     if (!active || !iframe.contentDocument) return;
     const doc = iframe.contentDocument;
     const sheet = doc.createElement("style");
@@ -422,6 +488,7 @@ function mountCard(root, plugin, html, sounds, revealed) {
       font-family:system-ui,sans-serif;font-size:clamp(18px,4vw,25px);
       line-height:1.55;text-align:start;padding:0;display:flow-root}
       hr{border:0;border-top:1px solid currentColor;opacity:.22;margin:1em 0}
+      math{font-family:math;font-size:1.04em} math[display="block"]{display:block;overflow-x:auto;margin:0.65em 0}
       mjx-container{overflow-x:auto;max-width:100%}`;
     doc.head.append(theme);
     const card = doc.createElement("div");

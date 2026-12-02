@@ -69,6 +69,7 @@ class Bridge:
         self.pending = None
         self.receipts = {}
         self.initialized = (DATA / "initialized").exists()
+        self.conflict = None
         self.sync_state = "never"
         self.last_sync = None
         self.dirty = True
@@ -79,9 +80,17 @@ class Bridge:
             "sync": self.sync_state,
             "lastSync": self.last_sync,
             "dirty": self.dirty,
+            "conflict": self.conflict,
         }
 
-    def sync(self):
+    def resolve(self, data):
+        direction = data.get("direction")
+        if (not self.conflict or data.get("ticket") != self.conflict["ticket"]
+                or direction not in self.conflict["directions"]):
+            raise ApiError(409, "Выбор устарел. Повторите синхронизацию.")
+        return self.sync(direction)
+
+    def sync(self, direction=None):
         auth_path = DATA / "auth.json"
         if not auth_path.exists():
             raise ApiError(503, "Авторизуйте мост на своём сервере Anki командой login.")
@@ -100,14 +109,28 @@ class Bridge:
             if outcome.required not in (SyncOutput.NO_CHANGES, SyncOutput.NORMAL_SYNC):
                 can_download = outcome.required in (SyncOutput.FULL_SYNC, SyncOutput.FULL_DOWNLOAD)
                 empty = self.col.card_count() == 0 and self.col.note_count() == 0
-                if self.initialized or not (can_download and empty):
+                directions = []
+                if can_download:
+                    directions.append("download")
+                if outcome.required in (SyncOutput.FULL_SYNC, SyncOutput.FULL_UPLOAD) and not empty:
+                    directions.append("upload")
+                initial_download = not self.initialized and can_download and empty
+                if not initial_download and (direction not in directions or not self.conflict
+                        or self.conflict["directions"] != directions):
                     self.sync_state = "conflict"
                     self.pending = None
-                    raise ApiError(409, "Сервер Anki требует полную синхронизацию. Выберите актуальную копию в клиенте Anki и сверяйтесь с README.", "full_sync")
+                    self.conflict = {"ticket": secrets.token_urlsafe(24), "directions": directions,
+                                     "cards": self.col.card_count()}
+                    raise ApiError(409, "Выберите, какую копию коллекции использовать.", "full_sync")
+                if not initial_download:
+                    backup_dir = DATA / "backups"
+                    backup_dir.mkdir(exist_ok=True)
+                    self.col.create_backup(backup_folder=str(backup_dir), force=True, wait_for_completion=True)
+                self.conflict = None
                 self.col.close_for_full_sync()
                 try:
                     self.col.full_upload_or_download(
-                        auth=auth, server_usn=outcome.server_media_usn, upload=False
+                        auth=auth, server_usn=outcome.server_media_usn, upload=direction == "upload"
                     )
                 finally:
                     self.col.reopen(after_full_sync=True)
@@ -123,6 +146,7 @@ class Bridge:
             LOG.warning("Sync failed (%s)", type(exc).__name__)
             raise ApiError(502, "Ошибка связи с сервером Anki. Проверьте подключение и авторизацию сервиса.", "sync_failed") from exc
 
+        self.conflict = None
         self.last_sync = int(time.time())
         self.sync_state = "ok"
         self.dirty = False
@@ -265,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             query = parse_qs(url.query, max_num_fields=4)
             bridge = self.server.bridge
-            data = self.read_body() if (method, url.path) == ("POST", "/v1/answer") else None
+            data = self.read_body() if method == "POST" and url.path in ("/v1/answer", "/v1/resolve") else None
             with bridge.lock:
                 match method, url.path:
                     case "GET", "/v1/status":
@@ -276,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
                         result = bridge.next_card(query.get("deck", [""])[0])
                     case "POST", "/v1/answer":
                         result = bridge.answer(data)
+                    case "POST", "/v1/resolve":
+                        result = bridge.resolve(data)
                     case "POST", "/v1/sync":
                         result = bridge.sync()
                     case "GET", "/v1/media":
