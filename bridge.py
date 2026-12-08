@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from anki.collection import Collection
 from anki.cards import Card
-from anki.scheduler_pb2 import CardAnswer
+from anki.scheduler_pb2 import CardAnswer, SchedulingStates
 from anki.sound import SoundOrVideoTag
 from anki.sync import SyncOutput
 from anki.sync_pb2 import SyncAuth
@@ -31,6 +31,8 @@ TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 RATINGS = (CardAnswer.AGAIN, CardAnswer.HARD, CardAnswer.GOOD, CardAnswer.EASY)
 MEDIA_LIMIT = 12 * 1024 * 1024
 SYNC_INTERVAL = 45
+PENDING_TTL = 7 * 24 * 3600
+PENDING_LIMIT = 5000
 LOG = logging.getLogger("anki-bridge")
 
 
@@ -66,13 +68,35 @@ class Bridge:
     def __init__(self):
         self.col = Collection(str(DATA / "collection.anki2"))
         self.lock = threading.Lock()
-        self.pending = None
+        # Each fetched card keeps its own ticket until it is answered. Tickets
+        # are persisted so a container restart or a long offline session does
+        # not invalidate cards the phone is still holding.
+        self.pending_path = DATA / "pending.json"
+        self.pending = self.load_pending()
         self.receipts = {}
         self.initialized = (DATA / "initialized").exists()
         self.conflict = None
         self.sync_state = "never"
         self.last_sync = None
         self.dirty = True
+
+    def load_pending(self):
+        try:
+            stored = json.loads(self.pending_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        now = time.time()
+        return {
+            ticket: entry for ticket, entry in stored.items()
+            if isinstance(entry, dict) and isinstance(entry.get("states"), str)
+            and now - entry.get("at", 0) < PENDING_TTL
+        }
+
+    def save_pending(self):
+        try:
+            write_private(self.pending_path, json.dumps(self.pending).encode())
+        except OSError:
+            LOG.warning("Could not persist pending tickets")
 
     def status(self):
         return {
@@ -81,6 +105,7 @@ class Bridge:
             "lastSync": self.last_sync,
             "dirty": self.dirty,
             "conflict": self.conflict,
+            "pending": len(self.pending),
         }
 
     def resolve(self, data):
@@ -118,7 +143,8 @@ class Bridge:
                 if not initial_download and (direction not in directions or not self.conflict
                         or self.conflict["directions"] != directions):
                     self.sync_state = "conflict"
-                    self.pending = None
+                    self.pending = {}
+                    self.save_pending()
                     self.conflict = {"ticket": secrets.token_urlsafe(24), "directions": directions,
                                      "cards": self.col.card_count()}
                     raise ApiError(409, "Выберите, какую копию коллекции использовать.", "full_sync")
@@ -135,6 +161,9 @@ class Bridge:
                 finally:
                     self.col.reopen(after_full_sync=True)
                 self.col.sync_media(auth)
+                # A full sync replaces the collection, so every open ticket is invalid.
+                self.pending = {}
+                self.save_pending()
             if not self.initialized:
                 write_private(DATA / "initialized", b"1\n")
                 self.initialized = True
@@ -174,7 +203,7 @@ class Bridge:
 
         return {"decks": list(flatten(root)), "status": self.status()}
 
-    def next_card(self, deck_id):
+    def next_card(self, deck_id, count=1):
         self.require_ready()
         if not re.fullmatch(r"[1-9][0-9]{0,18}", deck_id) or not any(
             str(deck.id) == deck_id for deck in self.col.decks.all_names_and_ids()
@@ -182,26 +211,43 @@ class Bridge:
             raise ApiError(404, "Колода не найдена.")
         if self.col.decks.current()["id"] != int(deck_id):
             self.col.decks.select(int(deck_id))
-        queue = self.col.sched.get_queued_cards()
-        self.pending = None
+        self.expire_pending()
+        queue = self.col.sched.get_queued_cards(fetch_limit=count)
         if not queue.cards:
-            return {"card": None}
-        queued = queue.cards[0]
-        card = Card(self.col, backend_card=queued.card)
-        card.start_timer()
-        ticket = secrets.token_urlsafe(24)
-        self.pending = (ticket, card, queued.states, time.monotonic())
+            return {"cards": [], "card": None}
 
         def sounds(tags):
             return [tag.filename for tag in tags if isinstance(tag, SoundOrVideoTag)]
 
-        front, back = card.question(), card.answer()
-        return {"card": {
-            "ticket": ticket, "front": front, "back": back,
-            "frontAudio": sounds(card.question_av_tags()),
-            "backAudio": sounds(card.answer_av_tags()),
-            "intervals": list(self.col.sched.describe_next_states(queued.states)),
-        }}
+        cards = []
+        now = time.time()
+        for queued in queue.cards:
+            card = Card(self.col, backend_card=queued.card)
+            card.start_timer()
+            ticket = secrets.token_urlsafe(24)
+            front, back = card.question(), card.answer()
+            self.pending[ticket] = {
+                "card": str(card.id),
+                "states": base64.b64encode(queued.states.SerializeToString()).decode(),
+                "at": now,
+            }
+            cards.append({
+                "ticket": ticket, "front": front, "back": back,
+                "frontAudio": sounds(card.question_av_tags()),
+                "backAudio": sounds(card.answer_av_tags()),
+                "intervals": list(self.col.sched.describe_next_states(queued.states)),
+            })
+        self.save_pending()
+        return {"cards": cards, "card": cards[0] if cards else None}
+
+    def expire_pending(self):
+        now = time.time()
+        expired = [ticket for ticket, entry in self.pending.items() if now - entry.get("at", 0) > PENDING_TTL]
+        for ticket in expired:
+            del self.pending[ticket]
+        while len(self.pending) > PENDING_LIMIT:
+            oldest = min(self.pending, key=lambda ticket: self.pending[ticket].get("at", 0))
+            del self.pending[oldest]
 
     def answer(self, data):
         self.require_ready()
@@ -210,18 +256,27 @@ class Bridge:
             raise ApiError(400, "Неверная оценка карточки.")
         if ticket in self.receipts and self.receipts[ticket] == rating:
             return self.status()
-        pending = self.pending
-        if not pending or pending[0] != ticket or time.monotonic() - pending[3] > 3600:
+        self.expire_pending()
+        entry = self.pending.get(ticket)
+        if not entry:
             raise ApiError(409, "Карточка устарела. Загрузите следующую.", "stale_card")
-        _, card, states, _ = pending
-        queue = self.col.sched.get_queued_cards()
-        if not queue.cards or queue.cards[0].card.id != card.id or queue.cards[0].states != states:
-            self.pending = None
-            raise ApiError(409, "Очередь Anki изменилась. Загрузите следующую карточку.", "stale_card")
-        self.col.sched.answer_card(self.col.sched.build_answer(
-            card=card, states=states, rating=RATINGS[rating - 1]
-        ))
-        self.pending = None
+        card = Card(self.col, id=int(entry["card"]))
+        states = SchedulingStates.FromString(base64.b64decode(entry["states"]))
+        elapsed = data.get("elapsed")
+        if type(elapsed) is not int or not 0 <= elapsed <= 86_400_000:
+            elapsed = max(0, int((time.time() - entry.get("at", time.time())) * 1000))
+        card.timer_started = time.time() - elapsed / 1000
+        try:
+            self.col.sched.answer_card(self.col.sched.build_answer(
+                card=card, states=states, rating=RATINGS[rating - 1]
+            ))
+        except Exception as exc:
+            del self.pending[ticket]
+            self.save_pending()
+            LOG.info("Stale answer (%s)", type(exc).__name__)
+            raise ApiError(409, "Карточка устарела. Загрузите следующую.", "stale_card") from exc
+        del self.pending[ticket]
+        self.save_pending()
         self.receipts[ticket] = rating
         if len(self.receipts) > 256:
             del self.receipts[next(iter(self.receipts))]
@@ -297,7 +352,11 @@ class Handler(BaseHTTPRequestHandler):
                     case "GET", "/v1/decks":
                         result = bridge.decks()
                     case "GET", "/v1/next":
-                        result = bridge.next_card(query.get("deck", [""])[0])
+                        count = query.get("count", ["1"])[0]
+                        result = bridge.next_card(
+                            query.get("deck", [""])[0],
+                            10 if count == "10" else 1,
+                        )
                     case "POST", "/v1/answer":
                         result = bridge.answer(data)
                     case "POST", "/v1/resolve":
